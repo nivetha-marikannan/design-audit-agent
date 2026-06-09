@@ -1,0 +1,500 @@
+================================================================================
+DESIGN AUDIT AGENT - COMPLETE TASK WRITE-UP (plain text)
+Aivar AI/ML Hiring Challenge - Agent 1 (Design Audit Agent)
+================================================================================
+
+Submission: Levels 1, 2, and 3 - all complete, tested, and verified end-to-end.
+Stack:      Python 3.12, Pydantic v2, Pillow + OpenCV + NumPy, a provider-agnostic
+            LLM layer (Gemini / Claude / OpenAI), Playwright (optional, for live
+            screenshots), Typer CLI, pytest (40 tests, all offline).
+
+This file is the plain-text version of WRITEUP.md, written in simple language so
+anyone can follow it without design or machine-learning background.
+
+
+--------------------------------------------------------------------------------
+0. THE ONE-LINE IDEA
+--------------------------------------------------------------------------------
+
+The agent looks at screenshots of a web page and reports design and accessibility
+problems. The catch every agent fails: an AI model will confidently make up
+problems that are not really there. So the whole design is built around one rule:
+
+    The model only GUESSES. The pixels DECIDE.
+    The model describes; the math decides.
+
+Whenever a problem can be measured (like color contrast), the agent measures it
+with real math on the real pixels and uses that number as the truth - even if it
+means overruling the AI.
+
+
+--------------------------------------------------------------------------------
+1. THE PROBLEM IT SOLVES
+--------------------------------------------------------------------------------
+
+Teams ship website changes constantly. Code review catches broken logic, but it
+is blind to how the page LOOKS and whether people can actually use it:
+
+  - A small color change can make text too faint to read. That is both a
+    usability problem and a legal/accessibility risk - and no code review catches
+    it, because no code logic changed.
+  - A spacing or weight change can make the main button look the same as a minor
+    one, so people miss it. Looks fine in a code diff.
+  - Designers cannot hand-check every change. By the time a human notices, the bad
+    version may already be live.
+
+This agent acts like an automated design reviewer in the pipeline: fast enough to
+run on every change, and trustworthy enough that people act on what it says. Trust
+is the key word - an agent that invents problems is worse than no agent at all.
+
+
+--------------------------------------------------------------------------------
+2. THE CORE IDEA, IN MORE DETAIL ("the model describes, the math decides")
+--------------------------------------------------------------------------------
+
+A naive agent is one AI call with a prompt. It demos well, then fails the way the
+challenge warns about: it hallucinates problems that are not in the image, and it
+gives vague advice ("improve the hierarchy") instead of specific, located fixes.
+
+This project defends against that in three layers:
+
+  1. Prompt discipline. Every claim the model makes must come with EVIDENCE ("what
+     in this image proves it") and a box of pixel coordinates (WHERE it is).
+     Forcing it to point at something cuts down on made-up claims.
+
+  2. Real measurement (the signature feature). Where a claim can be measured -
+     color contrast, and changes in contrast - the agent computes the answer using
+     the official WCAG formulas in code, and treats THAT as the truth. It either
+     confirms the model or throws the claim out.
+
+  3. A skeptical second look. Anything the math did not settle goes to a second AI
+     call whose only job is to try to disprove it. Anything it cannot verify is
+     dropped - and recorded, so the agent visibly catches its own mistakes.
+
+The same idea scales up: in Level 2 the measurable thing is the CHANGE in contrast
+between two versions, which is exactly what separates a real problem from a matter
+of taste.
+
+
+--------------------------------------------------------------------------------
+3. THE FIVE DESIGN PRINCIPLES IT CHECKS
+--------------------------------------------------------------------------------
+
+  1. Visual Hierarchy - is the most important thing the most prominent?
+  2. Contrast (WCAG AA) - is text readable against its background? (measurable)
+  3. Spacing - is there consistent, breathing room between elements?
+  4. Alignment - are things lined up on a clean grid?
+  5. Consistency - do similar elements look and behave the same way?
+
+Contrast is special: it has an exact formula and legal weight, and it is the thing
+AI models judge worst (they cannot read exact colors). So contrast is where the
+"measure it" approach pays off most, and that is where the math layer focuses.
+
+
+--------------------------------------------------------------------------------
+4. HOW THE CODE IS ORGANIZED (shared foundation)
+--------------------------------------------------------------------------------
+
+All three levels sit on the same building blocks, so they share everything except
+their own logic. The important seams (boundaries) are:
+
+  config.py            One typed place for all settings, loaded from the
+                       environment. No other file reads the environment directly.
+
+  image_loader.py      Loads and checks images (PNG / JPG / WebP). Rejects
+                       missing, empty, corrupt, or wrong-format files with clear
+                       errors. Keeps the raw pixels for the math layer.
+
+  models/base.py       The ONE interface every AI provider implements:
+                       generate(system, user_text, images=[...]). The rest of the
+                       agent never imports a vendor SDK directly. Also has a robust
+                       helper that pulls JSON out of messy model replies.
+
+  models/gemini.py     The three provider implementations, with retry/backoff.
+  models/claude.py     These are the only files that import a vendor library.
+  models/openai.py
+  models/factory.py    The single place a provider is chosen from config.
+
+  analysis/principles.py   The five principles + the official WCAG contrast math.
+  analysis/cv_verifier.py  LEVEL 1 pixel check of contrast claims.
+  analysis/diff_engine.py  LEVEL 2 pixel diff + before/after contrast measurement.
+  analysis/analyzer.py     Level 1 AI pass 1 (propose problems).
+  analysis/validator.py    Level 1 AI pass 2 (skeptical re-check).
+  analysis/comparator.py   Level 2 AI passes (compare two images + re-check).
+  analysis/prompts.py      All prompt text, in one place, versioned.
+
+  schema.py            The data contract (Pydantic). Output cannot be malformed -
+                       it is validated by type at the boundary.
+
+  agent.py             Level 1 orchestrator (one screenshot).
+  regression_agent.py  Level 2 orchestrator (before/after).
+
+  monitoring/          LEVEL 3 - the autonomous layer (NEW):
+    capture.py         Takes the screenshot itself (browser for live URLs, or a
+                       static backend for offline/testing).
+    baseline_store.py  Remembers the last-good version, with version history.
+    mask.py            Blocks out content that always changes (clocks, spinners).
+    monitor.py         Orchestrator: capture -> baseline -> mask -> compare -> verdict.
+
+  report.py            Turns results into JSON + readable Markdown (all levels).
+  annotator.py         Draws labeled boxes on the screenshot.
+  benchmark.py         Scores its own accuracy against a labeled answer key.
+  cli.py               The commands: analyze, compare, monitor, benchmark.
+
+Why these seams matter: the orchestrators never touch a vendor SDK or the
+environment; providers swap in one line; prompts are auditable in one file; and
+the output can never be broken because it is validated on the way out. Every
+finding also records HOW it was proven - "pixel_measured" (math, strongest),
+"llm_confirmed" (survived the second look), or "llm_proposed" (weakest).
+
+
+--------------------------------------------------------------------------------
+5. LEVEL 1 - ANALYZE ONE SCREENSHOT
+--------------------------------------------------------------------------------
+
+Goal: take one screenshot and list design problems across the five principles,
+each with a location, why it matters, a specific fix, a severity, and a confidence
+score - and with zero made-up problems.
+
+Pipeline (six steps in DesignAuditAgent.audit()):
+
+  [1] LOAD & NORMALIZE   Check the format, shrink huge images, keep the pixels.
+  [2] ANALYZE (AI #1)    Propose problems + boxes. This step casts a wide net.
+  [3] PIXEL-VERIFY (CV)  Measure real contrast; confirm it (and upgrade it) or
+                         disprove it (and drop it). THIS is the signature step.
+  [4] VALIDATE (AI #2)   Skeptical re-check of whatever the math did not settle;
+                         drop anything not clearly visible.
+  [5] THRESHOLD + RANK   Drop low-confidence items (measured ones are exempt),
+                         then sort by severity, then confidence.
+  [6] REPORT + ANNOTATE  Write JSON + Markdown + a screenshot with colored boxes.
+
+The signature step explained simply: for a contrast problem the model points at,
+the code samples the two main colors in that spot (the text and its background),
+computes the official contrast ratio, and then:
+  - if it FAILS the 4.5:1 minimum -> confirm it, replace the vague wording with the
+    real number, and raise confidence to about 100%.
+  - if it actually PASSES -> throw the claim out. The model was wrong.
+
+So a report can say: "measured #C8C8C8 on #F8F8F8 = 2.04:1, below the 4.5:1
+minimum" - a fact, not an opinion.
+
+The second look (validator) is "fail-closed": if it does not return a clear yes,
+the finding is dropped, not kept. Dropped items are listed in a "rejected" section
+so the agent SHOWS what it caught.
+
+Live evidence: on a flawed login page it confirmed a real 2.04:1 contrast failure;
+on a clean form it disproved its own hallucination ("measured 8.65:1, meets the
+minimum, no real problem") and rejected an invented spacing issue. The math
+overruled the model - exactly the point.
+
+
+--------------------------------------------------------------------------------
+6. LEVEL 2 - COMPARE BEFORE AND AFTER
+--------------------------------------------------------------------------------
+
+Goal: take a BEFORE and an AFTER screenshot, find what changed, and label each
+change as an improvement, a regression (worse), or neutral - with reasoning and a
+confidence score - then give one overall verdict. The hard requirement: tell
+objective regressions apart from matters of taste.
+
+Pipeline (five steps in RegressionAuditAgent.compare()):
+
+  [1] PIXEL DIFF         Measure how much changed and where (no AI).
+  [2] COMPARE (AI #1)    Propose the differences, each with a direction.
+  [3] CONTRAST-DELTA     Measure real contrast in the SAME spot of BOTH images. A
+      VERIFY             real drop below the minimum = a measured accessibility
+                         regression. THIS is the signature step for Level 2.
+  [4] VALIDATE (AI #2)   Skeptical re-check; drop made-up differences.
+  [5] VERDICT + ANNOTATE Net result; boxes colored by direction (red = worse,
+                         green = better).
+
+The key trick: the objective axis that separates taste from a real defect is the
+CHANGE in measured contrast. If contrast dropped below the minimum, that is not an
+opinion - it is a regression. And any measured accessibility regression DOMINATES
+the verdict: a page that improved in five small ways but broke readability in one
+is still reported as a regression, because shipping that is a real defect.
+
+Live evidence: on the demo pair the engine measured a subtitle going from 9.76:1
+down to 1.45:1 and called it a measured accessibility regression - even though the
+model had said that change was "neutral." The verdict came back REGRESSION, it
+correctly spotted a separate contrast IMPROVEMENT, and the second look rejected a
+made-up "button spacing increased" difference.
+
+How Level 2 reused Level 1: the model layer was changed to take a list of images,
+so the same three providers serve one image (Level 1) or two (Level 2) with no
+duplication; and the propose/re-check shape was mirrored, so the anti-hallucination
+spine is identical across levels.
+
+
+--------------------------------------------------------------------------------
+7. LEVEL 3 - AUTONOMOUS MONITORING (no human in the loop)
+--------------------------------------------------------------------------------
+
+Goal: remove the human. Level 2 must be HANDED a before and after. Level 3 takes
+the screenshots ITSELF, on a schedule or per deploy, against a remembered
+baseline, and decides whether the live page regressed - with nobody taking a
+screenshot.
+
+THE KEY POINT: the comparison engine did NOT change. Level 3 is purely the
+autonomy wrapped AROUND Level 2. Not one line of the compare/verify pipeline was
+modified. Everything new lives under monitoring/ and sits in FRONT of that engine:
+
+  source (URL or saved screenshot)
+        |
+  [1] CAPTURE          Take the screenshot. A headless browser for a live URL, or
+        |              a static backend that uses a saved screenshot (offline).
+        v
+  [2] BASELINE MEMORY  First time seeing this page -> save it as baseline v1 and
+        |              stop (nothing to compare to). Otherwise -> load the last
+        |              known-good version.
+        v
+  [3] MASK THE NOISE   Block out content that always changes (clocks, spinners),
+        |              both the user-configured spots AND ones found automatically.
+        v
+  [4] COMPARE() - UNCHANGED   Run the ENTIRE Level 2 pipeline, including the
+        |                     pixel-measured accessibility checks.
+        v
+  [5] STATUS + BASELINE  Regression or pass? Optionally promote the new capture to
+                         be the next baseline. Exit non-zero on a regression.
+
+7.1 Taking the screenshot itself (capture.py)
+  One small interface - capture(source, output) - hides HOW the screenshot was
+  taken. Two backends implement it:
+    - Browser backend (Playwright): opens a live URL in a headless browser and
+      screenshots it at a fixed window size. This is the real production path.
+      It is loaded only when needed, so it is an OPTIONAL dependency - if it is not
+      installed, you get a clear message telling you how to enable it.
+    - Static backend: uses an already-saved screenshot. This lets the whole Level 3
+      feature run and be tested with no browser and no network.
+
+7.2 Remembering the baseline (baseline_store.py)
+  A small folder-based store, keyed by a clean page id. For each page it keeps the
+  active baseline plus details (version, time, size, source) and a list of spots to
+  always ignore. Promoting a new baseline BUMPS the version and ARCHIVES the old
+  one into history/ - nothing is silently overwritten, so a bad baseline can always
+  be traced and rolled back.
+
+7.3 Ignoring things that always change (mask.py) - the real-world crux
+  This is what makes it usable in real life. A live page is never identical twice -
+  a clock ticks, a spinner spins. A naive monitor would scream "regression" at
+  that. It is handled two ways, both feeding the same compare:
+    - Configured spots: known always-changing rectangles you pin per page.
+    - Auto-detected spots: the agent takes the CURRENT page TWICE, a moment apart,
+      with no deploy in between. Anything that differs between those two same-state
+      shots is changing on its own - so it is masked automatically.
+  Masked spots are painted flat grey in BOTH images before either the pixel diff or
+  the AI sees them, so they can never produce a finding. Every mask is reported
+  (count + reason), never hidden.
+
+7.4 Acceptance criteria - status
+  - Capture a page on its own (no manual screenshot):     YES (browser + static).
+  - Keep a baseline to compare against over time:         YES (versioned + history).
+  - Detect regressions vs the baseline:                   YES (reuses Level 2 core).
+  - Handle dynamic content without false alarms:          YES (configured + auto mask).
+  - Flag accessibility regressions with measured proof:   YES (inherited from L2).
+  - Fit a CI / monitoring workflow:                        YES (monitor command,
+        non-zero exit on regression, watchlist of many pages, JSON + Markdown).
+
+7.5 Demonstrated end-to-end
+  On the demo page (a healthy baseline, a regressed new version with a ticking
+  clock, plus a same-state probe), one run:
+    1. Established baseline v1 on first sight.
+    2. Auto-detected and masked the ticking clock, so it was never reported.
+    3. Measured TWO accessibility regressions: the subtitle fell 9.76:1 -> 1.58:1
+       and the main button 5.07:1 -> 2.49:1, both below the minimum - overruling
+       the model, which had called the subtitle "neutral".
+    4. Rejected a made-up "company logo removed" difference in the second look.
+    5. Returned REGRESSION DETECTED and a non-zero exit code, and wrote the JSON
+       report, the Markdown report, and a screenshot with the problems boxed.
+
+  Honest note: the autonomy layer (capture, store, masking, pixel diff) ran live;
+  the contrast numbers above are real pixel math on the actual demo images. In the
+  recorded demo only the model's TEXT proposal is scripted (to keep it repeatable
+  and free of API-quota flakiness), and that script flows through the exact same
+  proven Level 2 code, with the pixels still overruling it. Against a real website
+  with a working key, the same command runs the identical path with a real browser.
+
+
+--------------------------------------------------------------------------------
+8. THE OUTPUT (data contract)
+--------------------------------------------------------------------------------
+
+Every result is validated by Pydantic, so a broken or out-of-range report cannot
+be produced. The main shapes:
+
+  Finding (Level 1): principle, title, location, severity, user_impact,
+    recommendation, confidence (0-100), evidence, verification, box, and optional
+    measured numbers.
+
+  DiffFinding (Level 2): title, principle, location, direction
+    (improvement/regression/neutral), severity, user_impact, reasoning, confidence,
+    is_accessibility_regression, verification, box, measured numbers.
+
+  Reports: image details, the findings, a "rejected" list (the caught
+    hallucinations), the model used, the annotated-image path, a timestamp, and -
+    for Level 2 - an overall verdict + how much changed. Level 3 wraps these in a
+    monitoring run: per-page status, baseline version, and which spots were masked.
+
+Example Level 1 finding (shortened):
+  {
+    "principle": "Contrast (WCAG AA)",
+    "title": "Subtitle text fails contrast",
+    "severity": "critical",
+    "user_impact": "Low-vision users cannot read the subtitle.",
+    "recommendation": "Darken from #C8C8C8 to at least #595959.",
+    "confidence": 100,
+    "evidence": "Measured #C8C8C8 on #F8F8F8 = 2.04:1, below 4.5:1.",
+    "verification": "pixel_measured",
+    "measured": {"contrast_ratio": 2.04, "wcag_aa_threshold": 4.5}
+  }
+
+Every run also writes a readable Markdown report and an annotated image (boxes by
+severity for Level 1, by direction for Level 2/3).
+
+
+--------------------------------------------------------------------------------
+9. KEY DECISIONS AND TRADE-OFFS
+--------------------------------------------------------------------------------
+
+  1. Measure contrast, not everything. It is exact, high-value, and the thing AI
+     handles worst. Trade-off: spacing/alignment are not yet math-backed; they rely
+     on the AI + second look. Chose depth over breadth.
+
+  2. Fail-closed second look. A missing yes drops the finding. Leans toward fewer
+     false alarms. Trade-off: may drop a real one occasionally - acceptable, since a
+     false alarm costs more trust than a miss.
+
+  3. Show the rejected items. The "rejected" list makes the self-correction
+     visible. Trade-off: a slightly busier report, worth it for trust.
+
+  4. Provider-agnostic. Switch model/provider in one line. In testing one Gemini
+     model had zero free quota while another worked, and the swap was trivial.
+     Trade-off: a thin abstraction layer to maintain.
+
+  5. Accessibility regressions win the verdict. One measured readability break
+     outweighs several cosmetic improvements. Deliberate - shipping it is a real
+     defect.
+
+  6. Strict output + robust JSON parsing. Strip stray text, validate types, surface
+     bad output as a clear error. Trade-off: some defensive code, never a broken
+     report.
+
+  7. (Level 3) The comparison core stays untouched. The autonomy is added in front
+     of it, not woven into it - proving the original architecture's seam was real.
+
+
+--------------------------------------------------------------------------------
+10. HANDLING REAL-WORLD MESS (it fails clearly, never silently)
+--------------------------------------------------------------------------------
+
+  - Bad inputs: missing, empty, corrupt, wrong-format, or oversized images all
+    raise a specific, readable error; huge images are shrunk.
+  - Size mismatch (Level 2): different dimensions are auto-aligned and flagged, not
+    crashed on.
+  - Messy AI output: JSON wrapped in extra text is extracted; truly broken JSON
+    becomes a clear error with the offending snippet logged.
+  - API faults: rate-limits and server errors are retried with backoff; auth errors
+    are NOT blindly retried.
+  - Clean inputs: a genuinely fine screenshot yields an empty report, not invented
+    problems.
+  - Capture faults (Level 3): an unreachable URL, missing browser, or corrupt file
+    becomes a per-page ERROR status with a helpful message - one bad page never
+    aborts a whole multi-page run.
+  - Volatile content (Level 3): clocks/spinners are masked before comparison, so a
+    live page that is never identical twice does not cause false alarms.
+  - Windows console: a Unicode crash found in testing was fixed (UTF-8 output;
+    reports written before screen rendering so a display glitch never loses files).
+
+Every step logs a structured event, so a full run can be reconstructed: what was
+asked, what was found, how it was classified, and what was decided.
+
+
+--------------------------------------------------------------------------------
+11. TESTING AND SELF-SCORING
+--------------------------------------------------------------------------------
+
+40 unit tests, all offline (no API key, no network, no browser):
+  - WCAG math vs official reference values.
+  - Level 1 contrast confirm/disprove behavior.
+  - Level 2 pixel diff + contrast-change detection.
+  - Image loading edge cases.
+  - Level 1 + Level 2 end-to-end logic with a scripted fake model (hallucination
+    rejection, thresholds, verdicts).
+  - Level 3 autonomy (11 tests): backend choice, static capture, baseline
+    versioning + history, dynamic-region detection and masking, and the full
+    monitor flow - baseline establish, regression detect, pass + auto-promote,
+    clock masking via a probe, and capture failure -> ERROR status.
+
+A scripted fake model returns canned replies so the agent's LOGIC is tested
+independently of any real AI. The whole suite runs in under a second.
+
+Self-scoring (benchmark.py): computes precision, recall, F1, and false-criticals
+against a labeled answer key, so accuracy is a measured number, not a claim.
+
+
+--------------------------------------------------------------------------------
+12. HOW TO RUN
+--------------------------------------------------------------------------------
+
+  pip install -r requirements.txt && pip install -e .
+  cp .env.example .env       # set DESIGN_AUDIT_PROVIDER + the matching API key
+
+  # Level 1 - analyze one screenshot
+  python examples/make_demo_images.py
+  design-audit analyze examples/bad_login.png --out reports/
+
+  # Level 2 - compare before/after
+  python examples/make_before_after.py
+  design-audit compare examples/baseline_login.png examples/current_login.png --out reports/
+
+  # Level 3 - autonomous monitoring, fully offline
+  python examples/make_monitoring_demo.py
+  design-audit monitor examples/monitor_v1.png --page-id acme-dashboard --establish-baseline --static
+  design-audit monitor examples/monitor_v2.png --page-id acme-dashboard --probe examples/monitor_v2_probe.png --static --out reports/
+
+  # Level 3 - against a real website (optional browser)
+  pip install playwright && python -m playwright install chromium
+  design-audit monitor https://your.app/page --establish-baseline
+  design-audit monitor https://your.app/page --out reports/   # exits non-zero on a regression
+
+  # Tests and self-scoring
+  pytest
+  design-audit benchmark benchmark/
+
+Provider is a one-line change in .env (gemini / claude / openai); the matching key
+is the only secret. Level 3's live capture is the only optional dependency; the
+offline static backend needs nothing extra.
+
+
+--------------------------------------------------------------------------------
+13. DEMO ASSETS
+--------------------------------------------------------------------------------
+
+  Level 1 video:   reports/level1_full_demo.mp4   + level1_voiceover_plain.txt
+  Level 2 video:   reports/regression_demo.mp4    + level2_voiceover_plain.txt
+  Level 3 video:   reports/monitoring_demo.mp4    + level3_voiceover_plain.txt
+
+Each video is silent and paced for a voiceover; the matching plain-text script is
+in reports/. The videos are rendered from the REAL output files (the JSON reports),
+not mock-ups.
+
+
+--------------------------------------------------------------------------------
+14. IN ONE PARAGRAPH
+--------------------------------------------------------------------------------
+
+This delivers all three levels of the Design Audit Agent, unified by one rule:
+verify the model's claims against real pixels. That rule answers the challenge's
+most-repeated requirement - no made-up findings - at the single-image level
+(measured contrast), the before/after level (measured contrast changes that tell
+real regressions from taste), and the autonomous level (the same measured check run
+with no human in the loop). Level 3 proved the architecture's central bet: it added
+the screenshot-taking, the baseline memory, and the noise filter WITHOUT changing a
+line of the comparison engine. The agent makes decisions, double-checks itself,
+fails clearly, stays inside guard rails, logs every step, runs on three AI providers
+by changing one setting, captures live pages with an optional browser (and fully
+offline without one), gates CI on real regressions, and measures its own accuracy.
+
+================================================================================
+END
+================================================================================

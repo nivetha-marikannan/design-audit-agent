@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+
+# Env & secrets
+.env
+
+# Agent outputs
+reports/
+*.annotated.png
+
+# Demo recording / video workflow (kept out of the public repo)
+DEMO_SCRIPT.md
+examples/demo_runner.py
+examples/make_*_video.py
+*.mp4
+*.mov
+*.srt
+*voiceover*
+
+# Tooling
+.pytest_cache/
+.coverage
+.DS_Store

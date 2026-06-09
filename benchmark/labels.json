@@ -1,0 +1,8 @@
+{
+  "bad_login.png": {
+    "expected_principles": ["Contrast (WCAG AA)", "Visual Hierarchy"]
+  },
+  "clean_form.png": {
+    "expected_principles": []
+  }
+}
